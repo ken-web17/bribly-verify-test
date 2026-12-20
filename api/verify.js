@@ -3,7 +3,8 @@
 const admin = require('firebase-admin');
 const { judge } = require('../judge');
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+// 使うモデル。環境変数 GEMINI_MODEL があれば最初に試し、「もう使えない(404)」なら、次の候補に自動で切りかえる
+const MODELS = [...new Set([process.env.GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'].filter(Boolean))];
 const DAILY_LIMIT = +(process.env.DAILY_LIMIT || 8); // 1人が1日に試せる回数
 
 function init() {
@@ -19,19 +20,24 @@ const PROMPT = [
 ].join('\n');
 
 async function ocr(b64) {
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + MODEL + ':generateContent', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: b64 } }] }],
-      generationConfig: { temperature: 0, responseMimeType: 'application/json' }
-    })
-  });
-  if (!r.ok) { const t = await r.text(); throw new Error('gemini ' + r.status + ' ' + t.slice(0, 200)); }
-  const j = await r.json();
-  const txt = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts[0].text;
-  const o = JSON.parse(txt || '{}');
-  return { sid: o.sid == null ? null : String(o.sid).slice(0, 20), name: o.name == null ? null : String(o.name).slice(0, 30), issued: o.issued == null ? null : String(o.issued).slice(0, 20) };
+  let last = '';
+  for (const model of MODELS) {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: b64 } }] }],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+      })
+    });
+    if (r.status === 404) { last = model; console.error('model not available: ' + model); continue; } // このモデルは、もう使えない → 次へ
+    if (!r.ok) { const t = await r.text(); throw new Error('gemini ' + r.status + ' ' + t.slice(0, 200)); }
+    const j = await r.json();
+    const txt = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts[0].text;
+    const o = JSON.parse(txt || '{}');
+    return { sid: o.sid == null ? null : String(o.sid).slice(0, 20), name: o.name == null ? null : String(o.name).slice(0, 30), issued: o.issued == null ? null : String(o.issued).slice(0, 20) };
+  }
+  throw new Error('no gemini model available (last tried: ' + last + ')');
 }
 
 module.exports = async (req, res) => {
@@ -43,14 +49,17 @@ module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'method' });
+  let step = 'init';
   try {
     init();
     let body = req.body;
     if (typeof body === 'string') body = JSON.parse(body);
     const { idToken, img } = body || {};
     if (!idToken || typeof img !== 'string' || !img.startsWith('data:image/jpeg;base64,') || img.length > 400000) return res.status(400).json({ error: 'bad' });
+    step = 'auth';
     let dec;
     try { dec = await admin.auth().verifyIdToken(idToken); } catch (e) { return res.status(401).json({ error: 'auth' }); }
+    step = 'db';
     const db = admin.firestore();
     const map = await db.doc('authmap/' + dec.uid).get();
     const pid = map.exists ? map.data().pid : dec.uid;
@@ -68,12 +77,14 @@ module.exports = async (req, res) => {
       t.set(lim, { day, n: n + 1 }); return true;
     });
     if (!okLimit) return res.status(429).json({ error: 'limit' });
+    step = 'ocr';
     const o = await ocr(img.split(',')[1]);
+    step = 'save';
     const r = judge(o, user, new Date());
     if (r.verified) await db.doc('users/' + pid).update({ verified: true, verifiedVia: 'id', verifiedAt: Date.now() });
     return res.status(200).json({ ok: true, verified: r.verified, problems: r.problems, ocr: { sid: o.sid, name: o.name, issued: o.issued } });
   } catch (e) {
     console.error(String(e && e.message || e).slice(0, 300));
-    return res.status(500).json({ error: 'server' });
+    return res.status(500).json({ error: 'server', step });
   }
 };
